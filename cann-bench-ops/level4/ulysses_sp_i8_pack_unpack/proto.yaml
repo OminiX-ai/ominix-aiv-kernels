@@ -1,0 +1,6 @@
+op_name: ominix_ulysses_sp_i8
+inputs:
+  - {name: o_bnsd_f16, dtype: float16, shape: [HL, S_cur, 128]}
+outputs:
+  - {name: out_f16, dtype: float16, shape: [SL, W*HL*128]}
+  - {name: out_i8, dtype: int8, shape: [SL, W*HL*128]}

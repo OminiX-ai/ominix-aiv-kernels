@@ -1,0 +1,7 @@
+op_name: ominix_cast_f32_argmax_bf16
+inputs:
+  - {name: logits_bf16, dtype: bfloat16, shape: [T, V]}
+outputs:
+  - {name: logits_f32, dtype: float32, shape: [T, V], optional: true}
+  - {name: top1_val, dtype: float32, shape: [T]}
+  - {name: top1_idx, dtype: int64, shape: [T]}

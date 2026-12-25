@@ -1,0 +1,9 @@
+op_name: ominix_rmsnorm_quant_i8
+inputs:
+  - {name: x, dtype: bfloat16_or_float16, shape: [T, D]}
+  - {name: gamma, dtype: bfloat16_or_float32, shape: [D]}
+  - {name: eps, dtype: float32}
+outputs:
+  - {name: y, dtype: bfloat16_or_float16, shape: [T, D]}
+  - {name: y_i8, dtype: int8, shape: [T, D]}
+  - {name: y_scale, dtype: float32, shape: [T]}

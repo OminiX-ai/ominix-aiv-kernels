@@ -1,0 +1,3 @@
+cases:
+  - {T: 1, C: 2048, X_STRIDE: 2048}
+  - {T: 8, C: 4096, X_STRIDE: 6144}

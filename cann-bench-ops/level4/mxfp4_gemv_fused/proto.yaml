@@ -1,0 +1,7 @@
+op_name: ominix_mxfp4_gemv_fused_bf16
+inputs:
+  - {name: x_bf16, dtype: bfloat16, shape: [T, K]}
+  - {name: w_u8, dtype: uint8, shape: [N, K/2]}
+  - {name: scale_u8, dtype: uint8, shape: [N, K/32]}
+outputs:
+  - {name: out_bf16, dtype: bfloat16, shape: [T, N]}

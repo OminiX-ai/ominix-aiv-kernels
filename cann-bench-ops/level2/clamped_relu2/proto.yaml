@@ -1,0 +1,6 @@
+op_name: ominix_clamped_relu2_bf16
+inputs:
+  - {name: x, dtype: bfloat16, shape: [N]}
+  - {name: scale, dtype: float32}
+outputs:
+  - {name: out, dtype: bfloat16, shape: [N]}

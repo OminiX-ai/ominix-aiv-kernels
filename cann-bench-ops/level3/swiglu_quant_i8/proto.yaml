@@ -1,0 +1,8 @@
+op_name: ominix_swiglu_quant_i8
+inputs:
+  - {name: gate_up, dtype: bfloat16_or_float16, shape: [T, 2*N]}
+  - {name: limit, dtype: float32}
+outputs:
+  - {name: y, dtype: bfloat16_or_float16, shape: [T, N]}
+  - {name: y_i8, dtype: int8, shape: [T, N]}
+  - {name: y_scale, dtype: float32, shape: [T]}

@@ -1,0 +1,17 @@
+[package]
+name = "ominix-aiv-kernels"
+version = "0.1.0"
+edition = "2021"
+description = "Shared Huawei Ascend 910B (dav-c220-vec) Ascend C AIV kernels with unified ELF + Rust/C bindings"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "ominix_aiv"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+
+[[example]]
+name = "aiv_hw_smoke"
+path = "examples/aiv_hw_smoke.rs"

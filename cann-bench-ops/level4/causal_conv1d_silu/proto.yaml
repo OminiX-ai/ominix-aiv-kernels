@@ -1,0 +1,8 @@
+op_name: ominix_causal_conv1d_silu_bf16
+inputs:
+  - {name: state_in, dtype: bfloat16, shape: [3, C]}
+  - {name: x, dtype: bfloat16, shape: [T, X_STRIDE]}
+  - {name: weight, dtype: bfloat16, shape: [C, 4]}
+outputs:
+  - {name: out, dtype: bfloat16, shape: [T, C]}
+  - {name: state_out, dtype: bfloat16, shape: [3, C]}

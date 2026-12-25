@@ -1,0 +1,6 @@
+op_name: ominix_mxfp4_dequant_bf16
+inputs:
+  - {name: w_u8, dtype: uint8, shape: [N, K/2]}
+  - {name: scale_u8, dtype: uint8, shape: [N, K/32]}
+outputs:
+  - {name: out_bf16, dtype: bfloat16, shape: [N, K]}
