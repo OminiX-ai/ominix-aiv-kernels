@@ -40,33 +40,30 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_bf16(
     const bool emit_bf   = (flags & 2LL) != 0;
     const bool rnd_quant = (flags & 4LL) != 0;
 
-    const int32_t bid = static_cast<int32_t>(GetBlockIdx()), bnum = static_cast<int32_t>(GetBlockNum());
-    const int32_t chunk = ((T + bnum - 1) / bnum + 7) & ~7;
-    const int32_t t0 = bid * chunk;
-    if (t0 >= T) return;
-    int32_t t1 = t0 + chunk; if (t1 > T) t1 = T;
-    const int32_t my_n = t1 - t0;
+    const RowRange rows = split_rows(T);
+    if (rows.count == 0) return;
+    const int32_t t0 = rows.first;
+    const int32_t my_n = rows.count;
 
-    const int32_t H0 = (N <= 7168) ? N : (N / 2);
+    // Keep both INT8 DMAs 32-byte aligned even when N/32 is odd.
+    const int32_t H0 = (N <= 7168) ? N : ((N / 2 + 31) & ~31);
     const int32_t H1 = N - H0;
     constexpr int32_t SC_BLK = 64;
 
     TPipe pipe;
-    TBuf<TPosition::VECCALC> b_g16, b_u16, b_out0, b_out1, b_tmp, b_i8, b_work, b_sc, b_scbuf;
-    pipe.InitBuffer(b_g16,  H0 * 2);
-    pipe.InitBuffer(b_u16,  H0 * 2);
+    TBuf<TPosition::VECCALC> b_g16, b_out0, b_out1, b_tmp, b_i8, b_work, b_sc, b_scbuf;
+    pipe.InitBuffer(b_g16,  H0 * 4);
     pipe.InitBuffer(b_out0, H0 * 4);
-    pipe.InitBuffer(b_out1, (H1 > 0 ? H1 : 64) * 4);
+    pipe.InitBuffer(b_out1, (H1 > 0 ? H1 : (do_clip ? H0 : 64)) * 4);
     pipe.InitBuffer(b_tmp,  H0 * 4);
     pipe.InitBuffer(b_i8,   H0);
     pipe.InitBuffer(b_work, 4096);
     pipe.InitBuffer(b_sc,   64);
     pipe.InitBuffer(b_scbuf, SC_BLK * 4);
 
-    LocalTensor<bfloat16_t> u_gbf  = b_g16.Get<bfloat16_t>(), u_ubf = b_u16.Get<bfloat16_t>();
-    LocalTensor<half>       u_g16  = b_g16.Get<half>(),       u_u16 = b_u16.Get<half>();
+    LocalTensor<bfloat16_t> u_gbf  = b_g16.Get<bfloat16_t>(), u_ubf = u_gbf[H0];
+    LocalTensor<half>       u_g16  = b_g16.Get<half>(),       u_u16 = u_g16[H0];
     LocalTensor<float>      u_out0 = b_out0.Get<float>(), u_out1 = b_out1.Get<float>(), u_tmp = b_tmp.Get<float>();
-    LocalTensor<int32_t>    u_i32  = b_tmp.Get<int32_t>();
     LocalTensor<int8_t>     u_i8   = b_i8.Get<int8_t>();
     LocalTensor<float>      u_work = b_work.Get<float>(), u_sc = b_sc.Get<float>(), u_scbuf = b_scbuf.Get<float>();
 
@@ -81,25 +78,27 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_bf16(
     }
 
     auto compute_half = [&](int64_t g_off, int64_t u_off, int32_t len, LocalTensor<float> &u_dst) __aicore__ -> float {
-        DataCopy(u_gbf, g_in[g_off], len);
-        DataCopy(u_ubf, g_in[u_off], len);
+        if (H1 == 0) {
+            DataCopy(u_gbf, g_in[g_off], len * 2);
+        } else {
+            DataCopy(u_gbf, g_in[g_off], len);
+            DataCopy(u_ubf, g_in[u_off], len);
+        }
         PipeBarrier<PIPE_ALL>();
         Cast(u_dst, u_gbf, RoundMode::CAST_NONE, len); // gate
-        Cast(u_tmp, u_ubf, RoundMode::CAST_NONE, len); // up
+        if (!do_clip) Cast(u_tmp, u_ubf, RoundMode::CAST_NONE, len);
+        else if (H1 == 0) Cast(u_out1, u_ubf, RoundMode::CAST_NONE, len);
         PipeBarrier<PIPE_V>();
 
         if (do_clip) {
+            // When the whole row fits, overlap up clipping with gate
+            // evaluation using the otherwise unused second output tile.
+            const float up_limit = bf16_round_f32(limit);
             Mins(u_dst, u_dst, limit, len);
-            Mins(u_tmp, u_tmp, limit, len);
-            PipeBarrier<PIPE_V>();
-            Maxs(u_tmp, u_tmp, -limit, len);
-            // Save clipped gate in u_gbf (BF16) or compute directly:
-            // To avoid extra UB buffer, store clipped up in u_ubf? Wait: up was BF16,
-            // clamp(bf16, -limit, limit) is exact in BF16 if limit is exact (10.0), or keep u_dst!
-            // Better: compute gate / (1 + exp(-max(gate, -80))) using u_dst & u_gbf:
-            Cast(u_ubf, u_tmp, RoundMode::CAST_RINT, len); // save clipped up in u_ubf
+            if (H1 == 0) Mins(u_out1, u_out1, up_limit, len);
             PipeBarrier<PIPE_V>();
             Maxs(u_tmp, u_dst, -80.0f, len);
+            if (H1 == 0) Maxs(u_out1, u_out1, -up_limit, len);
             PipeBarrier<PIPE_V>();
             Muls(u_tmp, u_tmp, -1.0f, len);
             PipeBarrier<PIPE_V>();
@@ -109,15 +108,26 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_bf16(
             PipeBarrier<PIPE_V>();
             Div(u_dst, u_dst, u_tmp, len); // silu(gate_c)
             PipeBarrier<PIPE_V>();
-            Cast(u_tmp, u_ubf, RoundMode::CAST_NONE, len); // reload clipped up
-            PipeBarrier<PIPE_V>();
-            Mul(u_dst, u_dst, u_tmp, len);
+            if (H1 == 0) {
+                Mul(u_dst, u_dst, u_out1, len);
+            } else {
+                // Up is BF16, so clipping it to the rounded boundary is
+                // exactly round_bf16(clamp(up, -limit, limit)).
+                Cast(u_tmp, u_ubf, RoundMode::CAST_NONE, len);
+                PipeBarrier<PIPE_V>();
+                Mins(u_tmp, u_tmp, up_limit, len);
+                PipeBarrier<PIPE_V>();
+                Maxs(u_tmp, u_tmp, -up_limit, len);
+                PipeBarrier<PIPE_V>();
+                Mul(u_dst, u_dst, u_tmp, len);
+            }
             PipeBarrier<PIPE_V>();
         } else {
             // Standard SwiGLU: gate / (1 + exp(-clamp(gate, -80, 80))) * up
             Muls(u_dst, u_dst, -1.0f, len);
             PipeBarrier<PIPE_V>();
             Mins(u_dst, u_dst, 80.0f, len);
+            PipeBarrier<PIPE_V>();
             Maxs(u_dst, u_dst, -80.0f, len);
             PipeBarrier<PIPE_V>();
             Exp(u_dst, u_dst, len);
@@ -138,8 +148,10 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_bf16(
             Cast(u_dst, u_gbf, RoundMode::CAST_NONE, len);
             PipeBarrier<PIPE_V>();
         }
-        PipeBarrier<PIPE_ALL>();
-        if (!emit_i8) return 0.0f;
+        if (!emit_i8) {
+            if (H1 > 0) PipeBarrier<PIPE_ALL>();
+            return 0.0f;
+        }
         Abs(u_tmp, u_dst, len);
         PipeBarrier<PIPE_V>();
         ReduceMax(u_sc, u_tmp, u_work, len, false);
@@ -149,20 +161,11 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_bf16(
 
     auto quant_half = [&](LocalTensor<float> &u_src, int32_t len, float inv_sc, int64_t dst_off) __aicore__ {
         Muls(u_src, u_src, inv_sc, len);
-        PipeBarrier<PIPE_V>();
-        Maxs(u_src, u_src, -127.0f, len);
-        Mins(u_src, u_src, 127.0f, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_i32, u_src, RoundMode::CAST_RINT, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_src, u_i32, RoundMode::CAST_NONE, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_g16, u_src, RoundMode::CAST_NONE, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_i8, u_g16, RoundMode::CAST_RINT, len);
-        PipeBarrier<PIPE_ALL>();
+        quantize_scaled(u_src, u_g16, u_i8, len);
         DataCopy(g_yi8[dst_off], u_i8, len);
-        PipeBarrier<PIPE_ALL>();
+        // The next row starts with a full barrier after reading its input.
+        // Within a split row, drain this write before reusing u_i8.
+        if (H1 > 0) PipeBarrier<PIPE_ALL>();
     };
 
     int32_t sc_cnt = 0, sc_base = t0;
@@ -187,22 +190,19 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_bf16(
             float amax = (m0 > m1) ? m0 : m1;
             float sc = amax / 127.0f;
             float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            // quantize_scaled drains scalar and vector writes. Submit
+            // the scale and the INT8 DMA together before the final wait.
+            u_scbuf.SetValue(sc_cnt++, sc);
             quant_half(u_out0, H0, inv_sc, bo);
             if (H1 > 0) quant_half(u_out1, H1, inv_sc, bo + H0);
-            u_scbuf.SetValue(sc_cnt++, sc);
-            if (sc_cnt == SC_BLK) {
+            if (sc_cnt == SC_BLK || i + 1 == my_n) {
+                DataCopyExtParams cp_sc{1, static_cast<uint32_t>(sc_cnt * 4), 0, 0, 0};
+                DataCopyPad(g_ysc[sc_base], u_scbuf, cp_sc);
                 PipeBarrier<PIPE_ALL>();
-                DataCopy(g_ysc[sc_base], u_scbuf, SC_BLK);
-                PipeBarrier<PIPE_ALL>();
-                sc_base += SC_BLK; sc_cnt = 0;
+                sc_base += sc_cnt;
+                sc_cnt = 0;
             }
         }
-    }
-    if (emit_i8 && sc_cnt > 0) {
-        PipeBarrier<PIPE_ALL>();
-        DataCopyExtParams cp_sc{1, static_cast<uint32_t>(sc_cnt * 4), 0, 0, 0};
-        DataCopyPad(g_ysc[sc_base], u_scbuf, cp_sc);
-        PipeBarrier<PIPE_ALL>();
     }
 }
 
@@ -230,21 +230,19 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_f16(
     const bool emit_f16  = (flags & 2LL) != 0;
     const bool rnd_quant = (flags & 4LL) != 0;
 
-    const int32_t bid = static_cast<int32_t>(GetBlockIdx()), bnum = static_cast<int32_t>(GetBlockNum());
-    const int32_t chunk = ((T + bnum - 1) / bnum + 7) & ~7;
-    const int32_t t0 = bid * chunk;
-    if (t0 >= T) return;
-    int32_t t1 = t0 + chunk; if (t1 > T) t1 = T;
-    const int32_t my_n = t1 - t0;
+    const RowRange rows = split_rows(T);
+    if (rows.count == 0) return;
+    const int32_t t0 = rows.first;
+    const int32_t my_n = rows.count;
 
-    const int32_t H0 = (N <= 7168) ? N : (N / 2);
+    // Keep both INT8 DMAs 32-byte aligned even when N/32 is odd.
+    const int32_t H0 = (N <= 7168) ? N : ((N / 2 + 31) & ~31);
     const int32_t H1 = N - H0;
     constexpr int32_t SC_BLK = 64;
 
     TPipe pipe;
-    TBuf<TPosition::VECCALC> b_g16, b_u16, b_out0, b_out1, b_tmp, b_i8, b_work, b_sc, b_scbuf;
-    pipe.InitBuffer(b_g16,  H0 * 2);
-    pipe.InitBuffer(b_u16,  H0 * 2);
+    TBuf<TPosition::VECCALC> b_g16, b_out0, b_out1, b_tmp, b_i8, b_work, b_sc, b_scbuf;
+    pipe.InitBuffer(b_g16,  H0 * 4);
     pipe.InitBuffer(b_out0, H0 * 4);
     pipe.InitBuffer(b_out1, (H1 > 0 ? H1 : 64) * 4);
     pipe.InitBuffer(b_tmp,  H0 * 4);
@@ -253,9 +251,8 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_f16(
     pipe.InitBuffer(b_sc,   64);
     pipe.InitBuffer(b_scbuf, SC_BLK * 4);
 
-    LocalTensor<half>    u_g16  = b_g16.Get<half>(), u_u16 = b_u16.Get<half>();
+    LocalTensor<half>    u_g16  = b_g16.Get<half>(), u_u16 = u_g16[H0];
     LocalTensor<float>   u_out0 = b_out0.Get<float>(), u_out1 = b_out1.Get<float>(), u_tmp = b_tmp.Get<float>();
-    LocalTensor<int32_t> u_i32  = b_tmp.Get<int32_t>();
     LocalTensor<int8_t>  u_i8   = b_i8.Get<int8_t>();
     LocalTensor<float>   u_work = b_work.Get<float>(), u_sc = b_sc.Get<float>(), u_scbuf = b_scbuf.Get<float>();
 
@@ -270,8 +267,12 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_f16(
     }
 
     auto compute_half = [&](int64_t g_off, int64_t u_off, int32_t len, LocalTensor<float> &u_dst) __aicore__ -> float {
-        DataCopy(u_g16, g_in[g_off], len);
-        DataCopy(u_u16, g_in[u_off], len);
+        if (H1 == 0) {
+            DataCopy(u_g16, g_in[g_off], len * 2);
+        } else {
+            DataCopy(u_g16, g_in[g_off], len);
+            DataCopy(u_u16, g_in[u_off], len);
+        }
         PipeBarrier<PIPE_ALL>();
         Cast(u_dst, u_g16, RoundMode::CAST_NONE, len);
         Cast(u_tmp, u_u16, RoundMode::CAST_NONE, len);
@@ -279,6 +280,7 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_f16(
         Muls(u_dst, u_dst, -1.0f, len);
         PipeBarrier<PIPE_V>();
         Mins(u_dst, u_dst, 80.0f, len);
+        PipeBarrier<PIPE_V>();
         Maxs(u_dst, u_dst, -80.0f, len);
         PipeBarrier<PIPE_V>();
         Exp(u_dst, u_dst, len);
@@ -297,8 +299,10 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_f16(
             Cast(u_dst, u_g16, RoundMode::CAST_NONE, len);
             PipeBarrier<PIPE_V>();
         }
-        PipeBarrier<PIPE_ALL>();
-        if (!emit_i8) return 0.0f;
+        if (!emit_i8) {
+            if (H1 > 0) PipeBarrier<PIPE_ALL>();
+            return 0.0f;
+        }
         Abs(u_tmp, u_dst, len);
         PipeBarrier<PIPE_V>();
         ReduceMax(u_sc, u_tmp, u_work, len, false);
@@ -308,20 +312,11 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_f16(
 
     auto quant_half = [&](LocalTensor<float> &u_src, int32_t len, float inv_sc, int64_t dst_off) __aicore__ {
         Muls(u_src, u_src, inv_sc, len);
-        PipeBarrier<PIPE_V>();
-        Maxs(u_src, u_src, -127.0f, len);
-        Mins(u_src, u_src, 127.0f, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_i32, u_src, RoundMode::CAST_RINT, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_src, u_i32, RoundMode::CAST_NONE, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_g16, u_src, RoundMode::CAST_NONE, len);
-        PipeBarrier<PIPE_V>();
-        Cast(u_i8, u_g16, RoundMode::CAST_RINT, len);
-        PipeBarrier<PIPE_ALL>();
+        quantize_scaled(u_src, u_g16, u_i8, len);
         DataCopy(g_yi8[dst_off], u_i8, len);
-        PipeBarrier<PIPE_ALL>();
+        // The next row starts with a full barrier after reading its input.
+        // Within a split row, drain this write before reusing u_i8.
+        if (H1 > 0) PipeBarrier<PIPE_ALL>();
     };
 
     int32_t sc_cnt = 0, sc_base = t0;
@@ -346,22 +341,19 @@ extern "C" __global__ __aicore__ void ominix_swiglu_quant_i8_f16(
             float amax = (m0 > m1) ? m0 : m1;
             float sc = amax / 127.0f;
             float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            // quantize_scaled drains scalar and vector writes. Submit
+            // the scale and the INT8 DMA together before the final wait.
+            u_scbuf.SetValue(sc_cnt++, sc);
             quant_half(u_out0, H0, inv_sc, bo);
             if (H1 > 0) quant_half(u_out1, H1, inv_sc, bo + H0);
-            u_scbuf.SetValue(sc_cnt++, sc);
-            if (sc_cnt == SC_BLK) {
+            if (sc_cnt == SC_BLK || i + 1 == my_n) {
+                DataCopyExtParams cp_sc{1, static_cast<uint32_t>(sc_cnt * 4), 0, 0, 0};
+                DataCopyPad(g_ysc[sc_base], u_scbuf, cp_sc);
                 PipeBarrier<PIPE_ALL>();
-                DataCopy(g_ysc[sc_base], u_scbuf, SC_BLK);
-                PipeBarrier<PIPE_ALL>();
-                sc_base += SC_BLK; sc_cnt = 0;
+                sc_base += sc_cnt;
+                sc_cnt = 0;
             }
         }
-    }
-    if (emit_i8 && sc_cnt > 0) {
-        PipeBarrier<PIPE_ALL>();
-        DataCopyExtParams cp_sc{1, static_cast<uint32_t>(sc_cnt * 4), 0, 0, 0};
-        DataCopyPad(g_ysc[sc_base], u_scbuf, cp_sc);
-        PipeBarrier<PIPE_ALL>();
     }
 }
 

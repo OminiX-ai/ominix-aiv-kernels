@@ -1,6 +1,6 @@
 # ominix-aiv-kernels
 
-Lightweight, standalone **Huawei Ascend 910B (`dav-c220-vec`) Ascend C AIV operator suite** producing a **single unified ELF (`125 KB`) + pure-C99 library (`libominix_aiv.a`) + zero-bloat Rust crate (`ominix-aiv-kernels`) + CANN-Bench specifications (`cann-bench-ops/`)**.
+Lightweight, standalone **Huawei Ascend 910B (`dav-c220-vec`) Ascend C AIV operator suite** producing a **single unified ELF (`130000 bytes`) + pure-C99 library (`libominix_aiv.a`) + zero-bloat Rust crate (`ominix-aiv-kernels`) + CANN-Bench specifications (`cann-bench-ops/`)**.
 
 Designed as the shared Ascend AIV kernel foundation across:
 - **OminiX-Ascend** — unified Ascend repository (C++ multimodal engines `Qwen-Image-2.1`, `MiniMax-H3`, `Qwen3-ASR`, `Qwen3-TTS` + pure-Rust LLM engines `DeepSeek-V4.1-Flash`, `GLM-5.3`, `Mistral-5 Flash`)
@@ -39,7 +39,16 @@ ominix-aiv-kernels/
 
 ---
 
-## Verified Ascend 910B1 Hardware Parity & Latency (All 28 Kernels)
+## Paired B1 and B2 measurements
+
+The [comparison report](benchmarks/910b/README.md) includes both CSV files, edge cases and guard checks. With CANN 9.3, the current ELF passed all 28 reference tests and 155 paired or independently checked cases on each chip. Reproduce on one device using a separate checkout of the baseline at `1b762bf`.
+
+```bash
+source /usr/local/Ascend/cann-9.3.0/set_env.sh
+scripts/compare_aiv.sh ../baseline 0 17 all > paired.csv
+```
+
+## Original 910B1 hardware parity and latency (28 kernels)
 
 Measured on real Huawei Ascend 910B1 (`CANN 9.3.0`, `./build/ominix_aiv_test_c 0` — **28/28 PASS**, `0` CANN errors):
 

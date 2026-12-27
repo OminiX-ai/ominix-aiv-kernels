@@ -261,7 +261,7 @@ ominix_acl_err_t ominix_aiv_rmsnorm_quant_i8_f16(
         uint64_t eps_bits;
         int64_t flags;
     } a = { x_f16, res_f16, gamma_f32, out_f16, out_i8, out_sc_f32, T, D, f32_to_u64_bits(eps), flags };
-    return LAUNCH(h, h->fn_rmsnorm_q8_f16, choose_blocks((T + 7) / 8, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_rmsnorm_q8_f16, choose_blocks(T, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_dynamic_quant_bf16_i8(
@@ -323,7 +323,7 @@ ominix_acl_err_t ominix_aiv_rmsnorm_adaln_quant_i8_bf16(
         int64_t flags;
     } a = { x_bf16, delta_bf16, norm_w_bf16, shift_bf16, scale_bf16, gate_bf16,
             adaln_idx_i32, out_bf16, out_i8, out_sc_f32, T, D, f32_to_u64_bits(eps), flags };
-    return LAUNCH(h, h->fn_adaln_q8_bf16, choose_blocks((T + 7) / 8, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_adaln_q8_bf16, choose_blocks(T, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_rmsnorm_adaln_quant_i8_f16(
@@ -341,7 +341,7 @@ ominix_acl_err_t ominix_aiv_rmsnorm_adaln_quant_i8_f16(
         int64_t flags;
     } a = { x_f16, delta_f16, norm_w_f16, shift_f16, scale_f16, gate_f16,
             adaln_idx_i32, out_f16, out_i8, out_sc_f32, T, D, f32_to_u64_bits(eps), flags };
-    return LAUNCH(h, h->fn_adaln_q8_f16, choose_blocks((T + 7) / 8, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_adaln_q8_f16, choose_blocks(T, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_gate_res_bf16(
@@ -378,7 +378,7 @@ ominix_acl_err_t ominix_aiv_swiglu_quant_i8_bf16(
         uint64_t limit_bits;
         int64_t flags;
     } a = { gate_up_bf16, y_bf16_out, y_i8_out, y_sc_f32_out, T, N, f32_to_u64_bits(limit), flags };
-    return LAUNCH(h, h->fn_swiglu_q8_bf16, choose_blocks((T + 7) / 8, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_swiglu_q8_bf16, choose_blocks(T, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_swiglu_quant_i8_f16(
@@ -391,7 +391,7 @@ ominix_acl_err_t ominix_aiv_swiglu_quant_i8_f16(
         void *gu, *yf16, *yi8, *ysc;
         int64_t T64, N64, flags;
     } a = { gate_up_f16, y_f16_out, y_i8_out, y_sc_f32_out, T, N, flags };
-    return LAUNCH(h, h->fn_swiglu_q8_f16, choose_blocks((T + 7) / 8, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_swiglu_q8_f16, choose_blocks(T, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_clamped_relu2_bf16(
@@ -483,7 +483,9 @@ ominix_acl_err_t ominix_aiv_reduce_topk_bf16(
 {
     if (T <= 0 || K_top <= 0 || D <= 0) return 0;
     struct { void *s, *sl, *w, *o; int64_t T64, K64, D64; } a = { src_bf16, slots_i32, topk_w_f32, out_bf16, T, K_top, D };
-    return LAUNCH(h, h->fn_reduce_topk_bf16, choose_blocks(T, OMINIX_MAX_BLOCKS), stream, a);
+    int64_t chunk = T <= 8 ? 256 : 1536;
+    int64_t jobs = T * ((D + chunk - 1) / chunk);
+    return LAUNCH(h, h->fn_reduce_topk_bf16, choose_blocks(jobs, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_scale_causal_mask_f32(
@@ -510,7 +512,7 @@ ominix_acl_err_t ominix_aiv_causal_conv1d_silu_bf16(
     struct { void *si, *x, *w, *o, *so; int64_t T64, C64, XS64; } a = {
         state_in_bf16, x_bf16, weight_bf16, out_bf16, state_out_bf16, T, C, x_stride
     };
-    return LAUNCH(h, h->fn_causal_conv1d_silu_bf16, choose_blocks((C + 255) / 256, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_causal_conv1d_silu_bf16, choose_blocks((C + 127) / 128, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_mxfp4_dequant_bf16(
@@ -544,7 +546,7 @@ ominix_acl_err_t ominix_aiv_ulysses_unpack_qkv_i8(
     int32_t W, int32_t SL, int32_t S_cur, int32_t kv_off, int32_t S_kv_tot, int32_t HL)
 {
     if (S_cur <= 0) return 0;
-    int32_t tile = (HL <= 8) ? 8 : 4;
+    int32_t tile = (HL <= 8 && SL % 16 == 0 && S_cur >= 768) ? 16 : 8;
     struct { void *rx, *q, *k, *v; int64_t W64, SL64, SC64, KVO64, SKV64, HL64; } a = {
         rx_i8, q_bnsd_f16, k_bnsd_f16, v_bnsd_f16, W, SL, S_cur, kv_off, S_kv_tot, HL
     };
@@ -571,5 +573,5 @@ ominix_acl_err_t ominix_aiv_ulysses_unpack_out_i8_q8(
     struct { void *rx, *f16, *i8, *sc; int64_t W64, SL64, HL64, flags; } a = {
         o_rx_i8, out_f16, out_i8, out_sc_f32, W, SL, HL, flags
     };
-    return LAUNCH(h, h->fn_ul_unpack_out_i8_q8, choose_blocks(SL / 8, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_ul_unpack_out_i8_q8, choose_blocks(SL, OMINIX_MAX_BLOCKS), stream, a);
 }

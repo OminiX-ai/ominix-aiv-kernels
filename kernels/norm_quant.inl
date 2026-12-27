@@ -63,7 +63,7 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_bf16(
     pipe.InitBuffer(buf_x_f32,      D * sizeof(float));
     pipe.InitBuffer(buf_tmp,        D * sizeof(float));
     pipe.InitBuffer(buf_f16,        D * sizeof(half));
-    pipe.InitBuffer(buf_i8,         D * sizeof(int8_t));
+    pipe.InitBuffer(buf_i8,         (D + 31) & ~31);
     pipe.InitBuffer(buf_work,       2048);
     pipe.InitBuffer(buf_sc,         32);
 
@@ -89,25 +89,23 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_bf16(
         g_ysc.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y_sc_out), T);
     }
 
+    // Issue all loads for the first row together. The temporary FP16
+    // conversion buffer is free until quantization at the end of the row.
+    auto residual = buf_f16.Get<bfloat16_t>();
     DataCopy(u_gbf, g_gamma, D);
-    PipeBarrier<PIPE_ALL>();
-    Cast(u_gf, u_gbf, RoundMode::CAST_NONE, D);
-    PipeBarrier<PIPE_ALL>();
-
     DataCopyExtParams sc_out{1, 4, 0, 0, 0};
 
     for (int32_t r = blk_idx; r < T; r += blk_dim) {
         const uint64_t ro = static_cast<uint64_t>(r) * D;
         DataCopy(u_xbf, g_x[ro], D);
+        if (has_res) DataCopy(residual, g_res[ro], D);
         PipeBarrier<PIPE_ALL>();
+        if (r == blk_idx) Cast(u_gf, u_gbf, RoundMode::CAST_NONE, D);
         Cast(u_xf, u_xbf, RoundMode::CAST_NONE, D);
+        if (has_res) Cast(u_tmp, residual, RoundMode::CAST_NONE, D);
         PipeBarrier<PIPE_V>();
 
         if (has_res) {
-            DataCopy(u_xbf, g_res[ro], D);
-            PipeBarrier<PIPE_ALL>();
-            Cast(u_tmp, u_xbf, RoundMode::CAST_NONE, D);
-            PipeBarrier<PIPE_V>();
             Add(u_xf, u_xf, u_tmp, D);
             PipeBarrier<PIPE_V>();
             Cast(u_xbf, u_xf, RoundMode::CAST_RINT, D);
@@ -124,9 +122,7 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_bf16(
         Mul(u_tmp, u_xf, u_xf, D);
         PipeBarrier<PIPE_V>();
         ReduceSum(u_sc, u_tmp, u_work, D);
-        PipeBarrier<PIPE_ALL>();
-        float denom = vec_sqrt_scalar(u_sc, u_sc.GetValue(0) * inv_d + eps);
-        float inv_rms = 1.0f / denom;
+        float inv_rms = inverse_rms(u_sc, D, inv_d, eps);
 
         Muls(u_xf, u_xf, inv_rms, D);
         PipeBarrier<PIPE_V>();
@@ -150,7 +146,7 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_bf16(
             float sc = dynamic_quant_ub(u_xf, u_tmp, u_f16, u_i8, u_work, u_sc, D, 0.0f);
             u_sc.SetValue(0, sc);
             PipeBarrier<PIPE_ALL>();
-            DataCopy(g_yi8[ro], u_i8, D);
+            store_i8_row(g_yi8[ro], u_i8, D);
             DataCopyPad(g_ysc[r], u_sc, sc_out);
             PipeBarrier<PIPE_ALL>();
         }
@@ -195,25 +191,22 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_f16(
     const bool emit_i8   = (flags & 8LL)  != 0;
     const bool rnd_quant = (flags & 16LL) != 0;
 
-    const int32_t bid  = static_cast<int32_t>(GetBlockIdx());
-    const int32_t bnum = static_cast<int32_t>(GetBlockNum());
-
-    const int32_t chunk = ((T + bnum - 1) / bnum + 7) & ~7;
-    const int32_t t0    = bid * chunk;
-    if (t0 >= T) return;
-    int32_t t1 = t0 + chunk;
-    if (t1 > T) t1 = T;
-    const int32_t my_n = t1 - t0;
+    const RowRange rows = split_rows(T);
+    if (rows.count == 0) return;
+    const int32_t t0 = rows.first;
+    const int32_t my_n = rows.count;
 
     constexpr int32_t SC_BLK = 64;
     TPipe pipe;
     TBuf<TPosition::VECCALC> b_x16, b_xf, b_rf, b_gam, b_i8, b_work, b_sc, b_scbuf;
-    // D=6144: 12+24+24+24+6+4+0.5 = ~95 KB < 192 KB UB!
+    TBuf<TPosition::VECCALC> b_res16;
+    pipe.InitBuffer(b_res16, D * sizeof(half));
+    LocalTensor<half> u_res16 = b_res16.Get<half>();
     pipe.InitBuffer(b_x16,   D * sizeof(half));
     pipe.InitBuffer(b_xf,    D * sizeof(float));
     pipe.InitBuffer(b_rf,    D * sizeof(float));
     pipe.InitBuffer(b_gam,   D * sizeof(float));
-    pipe.InitBuffer(b_i8,    D * sizeof(int8_t));
+    pipe.InitBuffer(b_i8,    (D + 31) & ~31);
     pipe.InitBuffer(b_work,  4096);
     pipe.InitBuffer(b_sc,    64);
     pipe.InitBuffer(b_scbuf, SC_BLK * sizeof(float));
@@ -242,7 +235,6 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_f16(
 
     if (do_norm) {
         DataCopy(u_gam, g_gam[0], D);
-        PipeBarrier<PIPE_ALL>();
     }
 
     int32_t sc_cnt  = 0;
@@ -252,15 +244,13 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_f16(
         const int64_t row_off = static_cast<int64_t>(t) * D;
 
         DataCopy(u_x16, g_x[row_off], D);
+        if (do_res) DataCopy(u_res16, g_res[row_off], D);
         PipeBarrier<PIPE_ALL>();
         Cast(u_xf, u_x16, RoundMode::CAST_NONE, D);
+        if (do_res) Cast(u_rf, u_res16, RoundMode::CAST_NONE, D);
         PipeBarrier<PIPE_V>();
 
         if (do_res) {
-            DataCopy(u_x16, g_res[row_off], D);
-            PipeBarrier<PIPE_ALL>();
-            Cast(u_rf, u_x16, RoundMode::CAST_NONE, D);
-            PipeBarrier<PIPE_V>();
             Add(u_xf, u_xf, u_rf, D);
             PipeBarrier<PIPE_V>();
             Cast(u_x16, u_xf, RoundMode::CAST_RINT, D);
@@ -277,8 +267,7 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_f16(
             Mul(u_rf, u_xf, u_xf, D);
             PipeBarrier<PIPE_V>();
             ReduceSum(u_sc, u_rf, u_work, D);
-            PipeBarrier<PIPE_ALL>();
-            float inv_r = vec_rsqrt_scalar(u_sc, u_sc.GetValue(0) * inv_d + eps);
+            float inv_r = inverse_rms(u_sc, D, inv_d, eps);
             Muls(u_xf, u_xf, inv_r, D);
             PipeBarrier<PIPE_V>();
             Mul(u_xf, u_xf, u_gam, D);
@@ -300,7 +289,7 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_quant_i8_f16(
 
         if (emit_i8) {
             float sc = dynamic_quant_ub(u_xf, u_rf, u_x16, u_i8, u_work, u_sc, D, 0.0f);
-            DataCopy(g_outi8[row_off], u_i8, D);
+            store_i8_row(g_outi8[row_off], u_i8, D);
             PipeBarrier<PIPE_ALL>();
             u_scbuf.SetValue(sc_cnt++, sc);
             if (sc_cnt == SC_BLK) {
@@ -343,7 +332,7 @@ extern "C" __global__ __aicore__ void ominix_dynamic_quant_bf16_i8(
     pipe.InitBuffer(buf_x16,  D * sizeof(bfloat16_t));
     pipe.InitBuffer(buf_xf,   D * sizeof(float));
     pipe.InitBuffer(buf_tmp,  D * sizeof(float));
-    pipe.InitBuffer(buf_i8,   D * sizeof(int8_t));
+    pipe.InitBuffer(buf_i8,   (D + 31) & ~31);
     pipe.InitBuffer(buf_work, 2048);
     pipe.InitBuffer(buf_sc,   32);
 
@@ -375,7 +364,7 @@ extern "C" __global__ __aicore__ void ominix_dynamic_quant_bf16_i8(
         u_sc.SetValue(0, sc);
         PipeBarrier<PIPE_ALL>();
 
-        DataCopy(g_yi8[off], u_i8, D);
+        store_i8_row(g_yi8[off], u_i8, D);
         DataCopyPad(g_ysc[r], u_sc, sc_out);
         PipeBarrier<PIPE_ALL>();
     }
@@ -404,7 +393,7 @@ extern "C" __global__ __aicore__ void ominix_dynamic_quant_f16_i8(
     pipe.InitBuffer(buf_x16,  D * sizeof(half));
     pipe.InitBuffer(buf_xf,   D * sizeof(float));
     pipe.InitBuffer(buf_tmp,  D * sizeof(float));
-    pipe.InitBuffer(buf_i8,   D * sizeof(int8_t));
+    pipe.InitBuffer(buf_i8,   (D + 31) & ~31);
     pipe.InitBuffer(buf_work, 2048);
     pipe.InitBuffer(buf_sc,   32);
 
@@ -435,7 +424,7 @@ extern "C" __global__ __aicore__ void ominix_dynamic_quant_f16_i8(
         u_sc.SetValue(0, sc);
         PipeBarrier<PIPE_ALL>();
 
-        DataCopy(g_yi8[off], u_i8, D);
+        store_i8_row(g_yi8[off], u_i8, D);
         DataCopyPad(g_ysc[r], u_sc, sc_out);
         PipeBarrier<PIPE_ALL>();
     }
@@ -638,13 +627,13 @@ extern "C" __global__ __aicore__ void ominix_gated_rmsnorm_bf16(
 // 7. ominix_rmsnorm_adaln_quant_i8_bf16 — DiT Fused GateRes + RMSNorm + AdaLN + Q8 (BF16)
 // flags: bit0=DO_GATE_RES, bit1=EMIT_BF16, bit2=EMIT_I8, bit3=NO_ADALN
 // -----------------------------------------------------------------------------
-extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_bf16(
-    GM_ADDR x_bf16, GM_ADDR delta_bf16, GM_ADDR norm_w_bf16,
-    GM_ADDR shift_bf16, GM_ADDR scale_bf16, GM_ADDR gate_bf16,
-    GM_ADDR adaln_idx_i32, GM_ADDR out_bf16, GM_ADDR out_i8, GM_ADDR out_sc_f32,
+template<typename Elem>
+__aicore__ inline void rmsnorm_adaln_quant(
+    GM_ADDR x_16, GM_ADDR delta_16, GM_ADDR norm_w_16,
+    GM_ADDR shift_16, GM_ADDR scale_16, GM_ADDR gate_16,
+    GM_ADDR adaln_idx_i32, GM_ADDR out_16, GM_ADDR out_i8, GM_ADDR out_sc_f32,
     int64_t T64, int64_t D64, uint64_t eps_bits, int64_t flags)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     const int32_t T = static_cast<int32_t>(T64);
     const int32_t D = static_cast<int32_t>(D64);
     if (T <= 0 || D <= 0 || D > 6144 || (D & 15) != 0) return;
@@ -652,16 +641,14 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_bf16(
     const float eps   = bits_to_f32(static_cast<uint32_t>(eps_bits));
     const float inv_d = 1.0f / static_cast<float>(D);
     const bool do_res   = (flags & 1LL) != 0;
-    const bool emit_bf  = (flags & 2LL) != 0;
+    const bool emit_16  = (flags & 2LL) != 0;
     const bool emit_i8  = (flags & 4LL) != 0;
     const bool no_adaln = (flags & 8LL) != 0;
 
-    const int32_t bid = static_cast<int32_t>(GetBlockIdx()), bnum = static_cast<int32_t>(GetBlockNum());
-    const int32_t chunk = ((T + bnum - 1) / bnum + 7) & ~7;
-    const int32_t t0 = bid * chunk;
-    if (t0 >= T) return;
-    int32_t t1 = t0 + chunk; if (t1 > T) t1 = T;
-    const int32_t my_n = t1 - t0;
+    const RowRange rows = split_rows(T);
+    if (rows.count == 0) return;
+    const int32_t t0 = rows.first;
+    const int32_t my_n = rows.count;
 
     constexpr int32_t SC_BLK = 64;
     TPipe pipe;
@@ -669,37 +656,41 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_bf16(
     pipe.InitBuffer(b_h16, D * 2); pipe.InitBuffer(b_d16, D * 2);
     pipe.InitBuffer(b_xf, D * 4);  pipe.InitBuffer(b_df, D * 4);
     pipe.InitBuffer(b_nw, D * 4);  pipe.InitBuffer(b_t0, D * 4);
-    pipe.InitBuffer(b_i8, D);      pipe.InitBuffer(b_work, 4096);
+    pipe.InitBuffer(b_i8, (D + 31) & ~31);      pipe.InitBuffer(b_work, 4096);
     pipe.InitBuffer(b_sc, 64);     pipe.InitBuffer(b_scbuf, SC_BLK * 4);
 
-    LocalTensor<bfloat16_t> u_hbf = b_h16.Get<bfloat16_t>(), u_dbf = b_d16.Get<bfloat16_t>();
-    LocalTensor<half>       u_h16 = b_h16.Get<half>();
-    LocalTensor<float>      u_xf = b_xf.Get<float>(), u_df = b_df.Get<float>(), u_nw = b_nw.Get<float>(), u_t0 = b_t0.Get<float>();
-    LocalTensor<int8_t>     u_i8 = b_i8.Get<int8_t>();
-    LocalTensor<float>      u_work = b_work.Get<float>(), u_sc = b_sc.Get<float>(), u_scbuf = b_scbuf.Get<float>();
+    // Maximum UB footprint is 29 * 6144 + 4416 bytes. The normalization
+    // weight is shared by all rows. Shift, scale and gate are indexed by tag.
+    TBuf<TPosition::VECCALC> b_params;
+    pipe.InitBuffer(b_params, D * 4 * sizeof(Elem));
+    auto weight = b_params.Get<Elem>(), scale = weight[D];
+    auto shift = weight[2 * D], gate = weight[3 * D];
+    auto u_h16 = b_h16.Get<Elem>(), u_d16 = b_d16.Get<Elem>();
+    auto narrow = b_h16.Get<half>();
+    LocalTensor<float>  u_xf = b_xf.Get<float>(), u_df = b_df.Get<float>(), u_nw = b_nw.Get<float>(), u_t0 = b_t0.Get<float>();
+    LocalTensor<int8_t> u_i8 = b_i8.Get<int8_t>();
+    LocalTensor<float>  u_work = b_work.Get<float>(), u_sc = b_sc.Get<float>(), u_scbuf = b_scbuf.Get<float>();
 
-    GlobalTensor<bfloat16_t> g_x, g_del, g_nw, g_sh, g_sc, g_gt, g_outbf;
+    GlobalTensor<Elem>   g_x, g_del, g_nw, g_sh, g_sc, g_gt, g_out16;
     GlobalTensor<int8_t> g_outi8; GlobalTensor<float> g_outsc;
     const __gm__ int32_t *idx_ptr = reinterpret_cast<const __gm__ int32_t *>(adaln_idx_i32);
 
-    g_x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x_bf16), static_cast<int64_t>(T) * D);
-    if (do_res) g_del.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(delta_bf16), static_cast<int64_t>(T) * D);
-    g_nw.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(norm_w_bf16), D);
+    g_x.SetGlobalBuffer(reinterpret_cast<__gm__ Elem*>(x_16), static_cast<int64_t>(T) * D);
+    if (do_res) g_del.SetGlobalBuffer(reinterpret_cast<__gm__ Elem*>(delta_16), static_cast<int64_t>(T) * D);
+    g_nw.SetGlobalBuffer(reinterpret_cast<__gm__ Elem*>(norm_w_16), D);
     if (!no_adaln) {
-        g_sh.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shift_bf16), static_cast<int64_t>(16) * D);
-        g_sc.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(scale_bf16), static_cast<int64_t>(16) * D);
+        g_sh.SetGlobalBuffer(reinterpret_cast<__gm__ Elem*>(shift_16), static_cast<int64_t>(16) * D);
+        g_sc.SetGlobalBuffer(reinterpret_cast<__gm__ Elem*>(scale_16), static_cast<int64_t>(16) * D);
     }
-    if (do_res && !no_adaln) g_gt.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gate_bf16), static_cast<int64_t>(16) * D);
-    if (emit_bf) g_outbf.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_bf16), static_cast<int64_t>(T) * D);
+    if (do_res && !no_adaln) g_gt.SetGlobalBuffer(reinterpret_cast<__gm__ Elem*>(gate_16), static_cast<int64_t>(16) * D);
+    if (emit_16) g_out16.SetGlobalBuffer(reinterpret_cast<__gm__ Elem*>(out_16), static_cast<int64_t>(T) * D);
     if (emit_i8) {
         g_outi8.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(out_i8), static_cast<int64_t>(T) * D);
         g_outsc.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(out_sc_f32), T);
     }
 
-    DataCopy(u_hbf, g_nw, D);
-    PipeBarrier<PIPE_ALL>();
-    Cast(u_nw, u_hbf, RoundMode::CAST_NONE, D);
-    PipeBarrier<PIPE_V>();
+    DataCopy(weight, g_nw, D);
+    int64_t last_mod = -1;
 
     int32_t sc_cnt = 0, sc_base = t0;
     for (int32_t i = 0; i < my_n; ++i) {
@@ -707,46 +698,47 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_bf16(
         const int64_t row_off = static_cast<int64_t>(t) * D;
         const int64_t mod_off = static_cast<int64_t>(no_adaln ? 0 : idx_ptr[t]) * D;
 
-        DataCopy(u_hbf, g_x[row_off], D);
-        if (do_res) DataCopy(u_dbf, g_del[row_off], D);
+        DataCopy(u_h16, g_x[row_off], D);
+        if (do_res) DataCopy(u_d16, g_del[row_off], D);
+        if (!no_adaln && mod_off != last_mod) {
+            DataCopy(scale, g_sc[mod_off], D);
+            DataCopy(shift, g_sh[mod_off], D);
+            if (do_res) DataCopy(gate, g_gt[mod_off], D);
+            last_mod = mod_off;
+        }
         PipeBarrier<PIPE_ALL>();
-        Cast(u_xf, u_hbf, RoundMode::CAST_NONE, D);
+        if (i == 0) Cast(u_nw, weight, RoundMode::CAST_NONE, D);
+        Cast(u_xf, u_h16, RoundMode::CAST_NONE, D);
         if (do_res) {
-            Cast(u_df, u_dbf, RoundMode::CAST_NONE, D);
-            PipeBarrier<PIPE_ALL>();
+            Cast(u_df, u_d16, RoundMode::CAST_NONE, D);
+            if (!no_adaln) Cast(u_t0, gate, RoundMode::CAST_NONE, D);
+            PipeBarrier<PIPE_V>();
             if (!no_adaln) {
-                DataCopy(u_dbf, g_gt[mod_off], D);
-                PipeBarrier<PIPE_ALL>();
-                Cast(u_t0, u_dbf, RoundMode::CAST_NONE, D);
-                PipeBarrier<PIPE_V>();
                 Mul(u_df, u_df, u_t0, D);
                 PipeBarrier<PIPE_V>();
             }
             Add(u_xf, u_xf, u_df, D);
             PipeBarrier<PIPE_V>();
-            Cast(u_hbf, u_xf, RoundMode::CAST_RINT, D);
+            Cast(u_h16, u_xf, RoundMode::CAST_RINT, D);
             PipeBarrier<PIPE_ALL>();
-            DataCopy(g_x[row_off], u_hbf, D);
+            DataCopy(g_x[row_off], u_h16, D);
             PipeBarrier<PIPE_ALL>();
-            Cast(u_xf, u_hbf, RoundMode::CAST_NONE, D);
+            Cast(u_xf, u_h16, RoundMode::CAST_NONE, D);
         }
 
         PipeBarrier<PIPE_V>();
         Mul(u_t0, u_xf, u_xf, D);
         PipeBarrier<PIPE_V>();
         ReduceSum(u_sc, u_t0, u_work, D);
-        PipeBarrier<PIPE_ALL>();
-        const float inv_rms = vec_rsqrt_scalar(u_sc, u_sc.GetValue(0) * inv_d + eps);
+        const float inv_rms = inverse_rms(u_sc, D, inv_d, eps);
         Muls(u_xf, u_xf, inv_rms, D);
         PipeBarrier<PIPE_V>();
         Mul(u_xf, u_xf, u_nw, D);
+        if (no_adaln) PipeBarrier<PIPE_V>();
 
         if (!no_adaln) {
-            DataCopy(u_hbf, g_sc[mod_off], D);
-            DataCopy(u_dbf, g_sh[mod_off], D);
-            PipeBarrier<PIPE_ALL>();
-            Cast(u_df, u_hbf, RoundMode::CAST_NONE, D);
-            Cast(u_t0, u_dbf, RoundMode::CAST_NONE, D);
+            Cast(u_df, scale, RoundMode::CAST_NONE, D);
+            Cast(u_t0, shift, RoundMode::CAST_NONE, D);
             PipeBarrier<PIPE_V>();
             Adds(u_df, u_df, 1.0f, D);
             PipeBarrier<PIPE_V>();
@@ -756,15 +748,15 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_bf16(
             PipeBarrier<PIPE_V>();
         }
 
-        if (emit_bf) {
-            Cast(u_hbf, u_xf, RoundMode::CAST_RINT, D);
+        if (emit_16) {
+            Cast(u_h16, u_xf, RoundMode::CAST_RINT, D);
             PipeBarrier<PIPE_ALL>();
-            DataCopy(g_outbf[row_off], u_hbf, D);
+            DataCopy(g_out16[row_off], u_h16, D);
             PipeBarrier<PIPE_ALL>();
         }
         if (emit_i8) {
-            float sc = dynamic_quant_ub(u_xf, u_t0, u_h16, u_i8, u_work, u_sc, D, 1.0e-8f);
-            DataCopy(g_outi8[row_off], u_i8, D);
+            float sc = dynamic_quant_ub(u_xf, u_t0, narrow, u_i8, u_work, u_sc, D, 1.0e-8f);
+            store_i8_row(g_outi8[row_off], u_i8, D);
             PipeBarrier<PIPE_ALL>();
             u_scbuf.SetValue(sc_cnt++, sc);
             if (sc_cnt == SC_BLK) {
@@ -783,6 +775,17 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_bf16(
     }
 }
 
+extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_bf16(
+    GM_ADDR x_bf16, GM_ADDR delta_bf16, GM_ADDR norm_w_bf16,
+    GM_ADDR shift_bf16, GM_ADDR scale_bf16, GM_ADDR gate_bf16,
+    GM_ADDR adaln_idx_i32, GM_ADDR out_bf16, GM_ADDR out_i8, GM_ADDR out_sc_f32,
+    int64_t T64, int64_t D64, uint64_t eps_bits, int64_t flags)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    rmsnorm_adaln_quant<bfloat16_t>(x_bf16, delta_bf16, norm_w_bf16, shift_bf16, scale_bf16, gate_bf16,
+        adaln_idx_i32, out_bf16, out_i8, out_sc_f32, T64, D64, eps_bits, flags);
+}
+
 // -----------------------------------------------------------------------------
 // 8. ominix_rmsnorm_adaln_quant_i8_f16 — DiT Fused GateRes + RMSNorm + AdaLN + Q8 (F16)
 // -----------------------------------------------------------------------------
@@ -793,141 +796,8 @@ extern "C" __global__ __aicore__ void ominix_rmsnorm_adaln_quant_i8_f16(
     int64_t T64, int64_t D64, uint64_t eps_bits, int64_t flags)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t T = static_cast<int32_t>(T64);
-    const int32_t D = static_cast<int32_t>(D64);
-    if (T <= 0 || D <= 0 || D > 6144 || (D & 15) != 0) return;
-
-    const float eps   = bits_to_f32(static_cast<uint32_t>(eps_bits));
-    const float inv_d = 1.0f / static_cast<float>(D);
-    const bool do_res   = (flags & 1LL) != 0;
-    const bool emit_f16 = (flags & 2LL) != 0;
-    const bool emit_i8  = (flags & 4LL) != 0;
-    const bool no_adaln = (flags & 8LL) != 0;
-
-    const int32_t bid = static_cast<int32_t>(GetBlockIdx()), bnum = static_cast<int32_t>(GetBlockNum());
-    const int32_t chunk = ((T + bnum - 1) / bnum + 7) & ~7;
-    const int32_t t0 = bid * chunk;
-    if (t0 >= T) return;
-    int32_t t1 = t0 + chunk; if (t1 > T) t1 = T;
-    const int32_t my_n = t1 - t0;
-
-    constexpr int32_t SC_BLK = 64;
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> b_h16, b_d16, b_xf, b_df, b_nw, b_t0, b_i8, b_work, b_sc, b_scbuf;
-    pipe.InitBuffer(b_h16, D * 2); pipe.InitBuffer(b_d16, D * 2);
-    pipe.InitBuffer(b_xf, D * 4);  pipe.InitBuffer(b_df, D * 4);
-    pipe.InitBuffer(b_nw, D * 4);  pipe.InitBuffer(b_t0, D * 4);
-    pipe.InitBuffer(b_i8, D);      pipe.InitBuffer(b_work, 4096);
-    pipe.InitBuffer(b_sc, 64);     pipe.InitBuffer(b_scbuf, SC_BLK * 4);
-
-    LocalTensor<half>   u_h16 = b_h16.Get<half>(), u_d16 = b_d16.Get<half>();
-    LocalTensor<float>  u_xf = b_xf.Get<float>(), u_df = b_df.Get<float>(), u_nw = b_nw.Get<float>(), u_t0 = b_t0.Get<float>();
-    LocalTensor<int8_t> u_i8 = b_i8.Get<int8_t>();
-    LocalTensor<float>  u_work = b_work.Get<float>(), u_sc = b_sc.Get<float>(), u_scbuf = b_scbuf.Get<float>();
-
-    GlobalTensor<half>   g_x, g_del, g_nw, g_sh, g_sc, g_gt, g_out16;
-    GlobalTensor<int8_t> g_outi8; GlobalTensor<float> g_outsc;
-    const __gm__ int32_t *idx_ptr = reinterpret_cast<const __gm__ int32_t *>(adaln_idx_i32);
-
-    g_x.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x_f16), static_cast<int64_t>(T) * D);
-    if (do_res) g_del.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(delta_f16), static_cast<int64_t>(T) * D);
-    g_nw.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(norm_w_f16), D);
-    if (!no_adaln) {
-        g_sh.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(shift_f16), static_cast<int64_t>(16) * D);
-        g_sc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(scale_f16), static_cast<int64_t>(16) * D);
-    }
-    if (do_res && !no_adaln) g_gt.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(gate_f16), static_cast<int64_t>(16) * D);
-    if (emit_f16) g_out16.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(out_f16), static_cast<int64_t>(T) * D);
-    if (emit_i8) {
-        g_outi8.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(out_i8), static_cast<int64_t>(T) * D);
-        g_outsc.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(out_sc_f32), T);
-    }
-
-    DataCopy(u_h16, g_nw, D);
-    PipeBarrier<PIPE_ALL>();
-    Cast(u_nw, u_h16, RoundMode::CAST_NONE, D);
-    PipeBarrier<PIPE_V>();
-
-    int32_t sc_cnt = 0, sc_base = t0;
-    for (int32_t i = 0; i < my_n; ++i) {
-        const int32_t t = t0 + i;
-        const int64_t row_off = static_cast<int64_t>(t) * D;
-        const int64_t mod_off = static_cast<int64_t>(no_adaln ? 0 : idx_ptr[t]) * D;
-
-        DataCopy(u_h16, g_x[row_off], D);
-        if (do_res) DataCopy(u_d16, g_del[row_off], D);
-        PipeBarrier<PIPE_ALL>();
-        Cast(u_xf, u_h16, RoundMode::CAST_NONE, D);
-        if (do_res) {
-            Cast(u_df, u_d16, RoundMode::CAST_NONE, D);
-            PipeBarrier<PIPE_ALL>();
-            if (!no_adaln) {
-                DataCopy(u_d16, g_gt[mod_off], D);
-                PipeBarrier<PIPE_ALL>();
-                Cast(u_t0, u_d16, RoundMode::CAST_NONE, D);
-                PipeBarrier<PIPE_V>();
-                Mul(u_df, u_df, u_t0, D);
-                PipeBarrier<PIPE_V>();
-            }
-            Add(u_xf, u_xf, u_df, D);
-            PipeBarrier<PIPE_V>();
-            Cast(u_h16, u_xf, RoundMode::CAST_RINT, D);
-            PipeBarrier<PIPE_ALL>();
-            DataCopy(g_x[row_off], u_h16, D);
-            PipeBarrier<PIPE_ALL>();
-            Cast(u_xf, u_h16, RoundMode::CAST_NONE, D);
-        }
-
-        PipeBarrier<PIPE_V>();
-        Mul(u_t0, u_xf, u_xf, D);
-        PipeBarrier<PIPE_V>();
-        ReduceSum(u_sc, u_t0, u_work, D);
-        PipeBarrier<PIPE_ALL>();
-        const float inv_rms = vec_rsqrt_scalar(u_sc, u_sc.GetValue(0) * inv_d + eps);
-        Muls(u_xf, u_xf, inv_rms, D);
-        PipeBarrier<PIPE_V>();
-        Mul(u_xf, u_xf, u_nw, D);
-
-        if (!no_adaln) {
-            DataCopy(u_h16, g_sc[mod_off], D);
-            DataCopy(u_d16, g_sh[mod_off], D);
-            PipeBarrier<PIPE_ALL>();
-            Cast(u_df, u_h16, RoundMode::CAST_NONE, D);
-            Cast(u_t0, u_d16, RoundMode::CAST_NONE, D);
-            PipeBarrier<PIPE_V>();
-            Adds(u_df, u_df, 1.0f, D);
-            PipeBarrier<PIPE_V>();
-            Mul(u_xf, u_xf, u_df, D);
-            PipeBarrier<PIPE_V>();
-            Add(u_xf, u_xf, u_t0, D);
-            PipeBarrier<PIPE_V>();
-        }
-
-        if (emit_f16) {
-            Cast(u_h16, u_xf, RoundMode::CAST_RINT, D);
-            PipeBarrier<PIPE_ALL>();
-            DataCopy(g_out16[row_off], u_h16, D);
-            PipeBarrier<PIPE_ALL>();
-        }
-        if (emit_i8) {
-            float sc = dynamic_quant_ub(u_xf, u_t0, u_h16, u_i8, u_work, u_sc, D, 1.0e-8f);
-            DataCopy(g_outi8[row_off], u_i8, D);
-            PipeBarrier<PIPE_ALL>();
-            u_scbuf.SetValue(sc_cnt++, sc);
-            if (sc_cnt == SC_BLK) {
-                PipeBarrier<PIPE_ALL>();
-                DataCopy(g_outsc[sc_base], u_scbuf, SC_BLK);
-                PipeBarrier<PIPE_ALL>();
-                sc_base += SC_BLK; sc_cnt = 0;
-            }
-        }
-    }
-    if (emit_i8 && sc_cnt > 0) {
-        PipeBarrier<PIPE_ALL>();
-        DataCopyExtParams cp_sc{1, static_cast<uint32_t>(sc_cnt * 4), 0, 0, 0};
-        DataCopyPad(g_outsc[sc_base], u_scbuf, cp_sc);
-        PipeBarrier<PIPE_ALL>();
-    }
+    rmsnorm_adaln_quant<half>(x_f16, delta_f16, norm_w_f16, shift_f16, scale_f16, gate_f16,
+        adaln_idx_i32, out_f16, out_i8, out_sc_f32, T64, D64, eps_bits, flags);
 }
 
 // -----------------------------------------------------------------------------

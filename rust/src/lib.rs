@@ -284,7 +284,7 @@ impl AivKernels {
         }
         self.launch(
             self.fn_rmsnorm_q8_f16,
-            choose_blocks((t + 7) / 8),
+            choose_blocks(t),
             stream,
             Args { x: x_f16, res: res_f16, g: gamma_f32, of16: out_f16, oi8: out_i8, osc: out_sc_f32, t, d, eps_bits: eps.to_bits() as u64, flags },
             "ominix_rmsnorm_quant_i8_f16",
@@ -356,7 +356,7 @@ impl AivKernels {
         }
         self.launch(
             self.fn_swiglu_q8_bf16,
-            choose_blocks((t + 7) / 8),
+            choose_blocks(t),
             stream,
             Args { gu: gate_up_bf16, ybf: y_bf16_out, yi8: y_i8_out, ysc: y_sc_out, t, n, limit_bits: limit.to_bits() as u64, flags },
             "ominix_swiglu_quant_i8_bf16",
@@ -374,7 +374,7 @@ impl AivKernels {
         struct Args { gu: *mut c_void, yf16: *mut c_void, yi8: *mut c_void, ysc: *mut c_void, t: i64, n: i64, flags: i64 }
         self.launch(
             self.fn_swiglu_q8_f16,
-            choose_blocks((t + 7) / 8),
+            choose_blocks(t),
             stream,
             Args { gu: gate_up_f16, yf16: y_f16_out, yi8: y_i8_out, ysc: y_sc_out, t, n, flags },
             "ominix_swiglu_quant_i8_f16",
@@ -445,7 +445,9 @@ impl AivKernels {
         if t <= 0 || k_top <= 0 || d <= 0 { return Ok(()); }
         #[repr(C)]
         struct Args { s: *mut c_void, sl: *mut c_void, w: *mut c_void, out: *mut c_void, t: i64, k_top: i64, d: i64 }
-        self.launch(self.fn_reduce_topk_bf16, choose_blocks(t), stream, Args { s: src_bf16, sl: slots_i32, w: topk_w_f32, out: out_bf16, t, k_top, d }, "ominix_reduce_topk_bf16")
+        let chunk = if t <= 8 { 256 } else { 1536 };
+        let jobs = t * ((d + chunk - 1) / chunk);
+        self.launch(self.fn_reduce_topk_bf16, choose_blocks(jobs), stream, Args { s: src_bf16, sl: slots_i32, w: topk_w_f32, out: out_bf16, t, k_top, d }, "ominix_reduce_topk_bf16")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -469,7 +471,7 @@ impl AivKernels {
         if t <= 0 || c <= 0 { return Ok(()); }
         #[repr(C)]
         struct Args { si: *mut c_void, x: *mut c_void, w: *mut c_void, out: *mut c_void, so: *mut c_void, t: i64, c: i64, x_stride: i64 }
-        self.launch(self.fn_causal_conv1d_silu_bf16, choose_blocks((c + 255) / 256), stream, Args { si: state_in, x, w: weight, out, so: state_out, t, c, x_stride }, "ominix_causal_conv1d_silu_bf16")
+        self.launch(self.fn_causal_conv1d_silu_bf16, choose_blocks((c + 127) / 128), stream, Args { si: state_in, x, w: weight, out, so: state_out, t, c, x_stride }, "ominix_causal_conv1d_silu_bf16")
     }
 
     pub unsafe fn launch_mxfp4_dequant_bf16(

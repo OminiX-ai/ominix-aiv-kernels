@@ -39,7 +39,7 @@ typedef struct ominix_aiv_acl_vtable {
 } ominix_aiv_acl_vtable_t;
 
 /* ---------------------------------------------------------------------------
- * Flag constants matching kernels/*.inl
+ * Flag constants matching the Ascend C kernels
  * --------------------------------------------------------------------------- */
 
 /* ominix_rmsnorm_quant_i8_bf16 */

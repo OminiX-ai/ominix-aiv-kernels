@@ -13,6 +13,23 @@ namespace ominix_aiv {
 
 using namespace AscendC;
 
+// The scale writers use DataCopyPad for partial 32-byte transfers. Assign
+// contiguous rows evenly even for batches smaller than a scale block.
+// Each row, including its scale and any in-place residual, has one owner.
+struct RowRange {
+    int32_t first;
+    int32_t count;
+};
+
+__aicore__ inline RowRange split_rows(int32_t rows) {
+    const int32_t id = static_cast<int32_t>(GetBlockIdx());
+    const int32_t blocks = static_cast<int32_t>(GetBlockNum());
+    if (rows <= blocks) return {id, id < rows ? 1 : 0};
+    const int32_t whole = rows / blocks;
+    const int32_t extra = rows - whole * blocks;
+    return {id * whole + (id < extra ? id : extra), whole + (id < extra ? 1 : 0)};
+}
+
 __aicore__ inline float bits_to_f32(uint32_t u) {
     union {
         uint32_t u;
@@ -87,8 +104,58 @@ __aicore__ inline float vec_sigmoid_scalar(LocalTensor<float>& tmp, float x) {
     return 1.0f / (1.0f + e);
 }
 
+// Only a power-of-two width can use a separate vector multiply and add
+// without rounding the product first. Keep the original scalar expression
+// for widths like 5376, where even a 1-ulp change can alter INT8 output.
+__aicore__ inline float inverse_rms(LocalTensor<float>& sum, int32_t d, float inv_d, float eps) {
+    if ((d & (d - 1)) != 0) {
+        PipeBarrier<PIPE_ALL>();
+        return vec_rsqrt_scalar(sum, sum.GetValue(0) * inv_d + eps);
+    }
+    PipeBarrier<PIPE_V>();
+    Muls(sum, sum, inv_d, 8);
+    PipeBarrier<PIPE_V>();
+    Adds(sum, sum, eps, 8);
+    PipeBarrier<PIPE_V>();
+    Sqrt(sum, sum, 8);
+    PipeBarrier<PIPE_ALL>();
+    return 1.0f / sum.GetValue(0);
+}
+
+// Round to an integer in FP32 before narrowing. Converting to half first
+// would move some values onto a different side of a half-integer tie.
+__aicore__ inline void quantize_scaled(
+    LocalTensor<float>& scaled, LocalTensor<half>& narrow, LocalTensor<int8_t>& out, int32_t n)
+{
+    PipeBarrier<PIPE_V>();
+    Maxs(scaled, scaled, -127.0f, n);
+    PipeBarrier<PIPE_V>();
+    Mins(scaled, scaled, 127.0f, n);
+    PipeBarrier<PIPE_V>();
+    Cast(scaled, scaled, RoundMode::CAST_RINT, n);
+    PipeBarrier<PIPE_V>();
+    Cast(narrow, scaled, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    Cast(out, narrow, RoundMode::CAST_RINT, n);
+    PipeBarrier<PIPE_ALL>();
+}
+
+// A 16-aligned BF16/FP16 row can end with 16 bytes of INT8 data.
+// DataCopy transfers whole 32-byte blocks, so use an exact-length DMA
+// for that case. Do not write into the next core's row.
+__aicore__ inline void store_i8_row(
+    const GlobalTensor<int8_t>& dst, const LocalTensor<int8_t>& src, int32_t width)
+{
+    if ((width & 31) == 0) {
+        DataCopy(dst, src, width);
+    } else {
+        DataCopyExtParams cp{1, static_cast<uint32_t>(width), 0, 0, 0};
+        DataCopyPad(dst, src, cp);
+    }
+}
+
 // Exact symmetric per-row dynamic INT8 quantization in UB (matches aclnnDynamicQuant):
-//   Input:  u_xf [D] F32 (clobbered via ReinterpretCast<int32_t>)
+//   Input:  u_xf [D] F32
 //   Output: u_i8 [D] INT8, returns scale = max(amax / 127.0f, min_scale)
 __aicore__ inline float dynamic_quant_ub(
     LocalTensor<float>& u_xf,
@@ -112,23 +179,7 @@ __aicore__ inline float dynamic_quant_ub(
     float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
 
     Muls(u_tmp, u_xf, inv_sc, D);
-    PipeBarrier<PIPE_V>();
-    Maxs(u_tmp, u_tmp, -127.0f, D);
-    PipeBarrier<PIPE_V>();
-    Mins(u_tmp, u_tmp, 127.0f, D);
-    PipeBarrier<PIPE_V>();
-
-    // Round F32 -> I32 (RINT) -> F32 -> F16 -> I8 to eliminate F16 truncation bias
-    LocalTensor<int32_t> u_i32 = u_xf.ReinterpretCast<int32_t>();
-    Cast(u_i32, u_tmp, RoundMode::CAST_RINT, D);
-    PipeBarrier<PIPE_V>();
-    Cast(u_tmp, u_i32, RoundMode::CAST_NONE, D);
-    PipeBarrier<PIPE_V>();
-    Cast(u_f16, u_tmp, RoundMode::CAST_NONE, D);
-    PipeBarrier<PIPE_V>();
-    Cast(u_i8, u_f16, RoundMode::CAST_RINT, D);
-    PipeBarrier<PIPE_ALL>();
-
+    quantize_scaled(u_tmp, u_f16, u_i8, D);
     return sc;
 }
 
@@ -141,11 +192,21 @@ __aicore__ inline void init_mxfp4_luts_fast(
         0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
         0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u
     };
-    for (int32_t b = 0; b < 256; ++b) {
-        uint32_t lo = static_cast<uint32_t>(E2M1_F16[b & 0x0F]);
-        uint32_t hi = static_cast<uint32_t>(E2M1_F16[(b >> 4) & 0x0F]);
-        lut_pair_u32.SetValue(b, lo | (hi << 16));
-        lut_e8m0_f32.SetValue(b, e8m0_to_f32(static_cast<uint8_t>(b)));
+    // Form the exponent bits in parallel. E8M0 zero encodes 2^-127.
+    LocalTensor<int32_t> exps = lut_e8m0_f32.ReinterpretCast<int32_t>();
+    CreateVecIndex(exps, int32_t(0), 256);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(exps, exps, int32_t(23), 256);
+
+    // Low and high halfwords are disjoint. Reuse the first row of 16
+    // low nibbles for every high nibble, preserving signed zero exactly.
+    LocalTensor<int32_t> pairs = lut_pair_u32.ReinterpretCast<int32_t>();
+    for (int32_t lo = 0; lo < 16; ++lo) pairs.SetValue(lo, E2M1_F16[lo]);
+    PipeBarrier<PIPE_ALL>();
+    exps.SetValue(0, 0x00400000);
+    for (int32_t hi = 1; hi < 16; ++hi) {
+        int32_t bits = static_cast<int32_t>(static_cast<uint32_t>(E2M1_F16[hi]) << 16);
+        Adds(pairs[hi * 16], pairs, bits, 16);
     }
 }
 

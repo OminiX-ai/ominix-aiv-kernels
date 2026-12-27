@@ -29,13 +29,13 @@ extern "C" __global__ __aicore__ void ominix_cast_f32_argmax_bf16(
     if (T <= 0 || V <= 0) return;
 
     const bool write_f32 = (logits_f32_out != nullptr);
-    constexpr int32_t CHUNK = 4096;
+    constexpr int32_t CHUNK = 16384;
 
     TPipe pipe;
     TBuf<TPosition::VECCALC> buf_bf, buf_f32, buf_work, buf_red, buf_val, buf_idx;
     pipe.InitBuffer(buf_bf,   CHUNK * sizeof(bfloat16_t));
     pipe.InitBuffer(buf_f32,  CHUNK * sizeof(float));
-    pipe.InitBuffer(buf_work, 2048);
+    pipe.InitBuffer(buf_work, 8192);
     pipe.InitBuffer(buf_red,  32);
     pipe.InitBuffer(buf_val,  32);
     pipe.InitBuffer(buf_idx,  32);
@@ -63,7 +63,9 @@ extern "C" __global__ __aicore__ void ominix_cast_f32_argmax_bf16(
     DataCopyPadExtParams<bfloat16_t> pad_bf{false, 0, 0, static_cast<bfloat16_t>(0)};
 
     for (int32_t r = blk_idx; r < T; r += blk_dim) {
-        float best_val = -1e38f;
+        // A completely masked row is -inf, and finite BF16 logits can
+        // also be below -1e38. Never introduce a spurious larger maximum.
+        float best_val = -__builtin_inff();
         int64_t best_idx = 0;
         const uint64_t row_base = static_cast<uint64_t>(r) * V;
 
@@ -259,12 +261,15 @@ extern "C" __global__ __aicore__ void ominix_reduce_topk_bf16(
 
     const int32_t blk_idx = GetBlockIdx();
     const int32_t blk_dim = GetBlockNum();
-    constexpr int32_t CHUNK = 2048;
+    // Split the channel dimension when there are too few tokens to
+    // occupy the device. The reduction order within a channel is unchanged.
+    const int32_t CHUNK = T <= 8 ? 256 : 1536;
+    const int32_t chunks = (D + CHUNK - 1) / CHUNK;
 
     TPipe pipe;
     TBuf<TPosition::VECCALC> b_sbf, b_sf, b_acc, b_obf, b_sl, b_w;
-    pipe.InitBuffer(b_sbf, CHUNK * sizeof(bfloat16_t));
-    pipe.InitBuffer(b_sf,  CHUNK * sizeof(float));
+    pipe.InitBuffer(b_sbf, K_top * CHUNK * sizeof(bfloat16_t));
+    pipe.InitBuffer(b_sf,  K_top * CHUNK * sizeof(float));
     pipe.InitBuffer(b_acc, CHUNK * sizeof(float));
     pipe.InitBuffer(b_obf, CHUNK * sizeof(bfloat16_t));
     pipe.InitBuffer(b_sl,  64);
@@ -290,42 +295,44 @@ extern "C" __global__ __aicore__ void ominix_reduce_topk_bf16(
     DataCopyPadExtParams<float> pad_f{false, 0, 0, 0.0f};
     DataCopyExtParams cp_kt{1, static_cast<uint32_t>(K_top * 4), 0, 0, 0};
 
-    int32_t sl_arr[16];
-    float w_arr[16];
-
-    for (int32_t ti = blk_idx; ti < T; ti += blk_dim) {
+    for (int32_t job = blk_idx; job < T * chunks; job += blk_dim) {
+        const int32_t ti = job / chunks;
+        const int32_t c0 = (job - ti * chunks) * CHUNK;
+        const int32_t len = D - c0 < CHUNK ? D - c0 : CHUNK;
+        const int32_t pad_len = (len + 15) & ~15;
         DataCopyPad(sl_ub, g_sl[static_cast<uint64_t>(ti) * K_top], cp_kt, pad_i);
         DataCopyPad(w_ub, g_w[static_cast<uint64_t>(ti) * K_top], cp_kt, pad_f);
+        Duplicate(acc, 0.0f, pad_len);
         PipeBarrier<PIPE_ALL>();
+
+        // Issue all valid loads before waiting, then widen once. At K=16
+        // and 1536 channels the live tiles fit within 156 KiB of UB.
+        DataCopyExtParams cp{1, static_cast<uint32_t>(len * 2), 0, 0, 0};
+        float weights[16];
+        int32_t active = 0;
         for (int32_t k = 0; k < K_top; ++k) {
-            sl_arr[k] = sl_ub.GetValue(k);
-            w_arr[k]  = w_ub.GetValue(k);
+            const int32_t slot = sl_ub.GetValue(k);
+            if (slot < 0) continue;
+            DataCopyPad(sbf[active * pad_len], g_src[static_cast<uint64_t>(slot) * D + c0], cp, pad_bf);
+            weights[active++] = w_ub.GetValue(k);
         }
-
-        for (int32_t c0 = 0; c0 < D; c0 += CHUNK) {
-            const int32_t len     = (D - c0 < CHUNK) ? (D - c0) : CHUNK;
-            const int32_t pad_len = (len + 15) & ~15;
-            Duplicate(acc, 0.0f, pad_len);
+        if (active > 0) {
+            PipeBarrier<PIPE_ALL>();
+            Cast(sf, sbf, RoundMode::CAST_NONE, active * pad_len);
             PipeBarrier<PIPE_V>();
-
-            DataCopyExtParams cp{1, static_cast<uint32_t>(len * 2), 0, 0, 0};
-            for (int32_t k = 0; k < K_top; ++k) {
-                const int32_t slot = sl_arr[k];
-                if (slot < 0) continue;
-                DataCopyPad(sbf, g_src[static_cast<uint64_t>(slot) * D + c0], cp, pad_bf);
-                PipeBarrier<PIPE_ALL>();
-                Cast(sf, sbf, RoundMode::CAST_NONE, pad_len);
-                PipeBarrier<PIPE_V>();
-                Muls(sf, sf, w_arr[k], pad_len);
-                PipeBarrier<PIPE_V>();
-                Add(acc, acc, sf, pad_len);
+            for (int32_t k = 0; k < active; ++k) {
+                Muls(sf[k * pad_len], sf[k * pad_len], weights[k], pad_len);
+            }
+            PipeBarrier<PIPE_V>();
+            for (int32_t k = 0; k < active; ++k) {
+                Add(acc, acc, sf[k * pad_len], pad_len);
                 PipeBarrier<PIPE_V>();
             }
-            Cast(obf, acc, RoundMode::CAST_RINT, pad_len);
-            PipeBarrier<PIPE_ALL>();
-            DataCopyPad(g_out[static_cast<uint64_t>(ti) * D + c0], obf, cp);
-            PipeBarrier<PIPE_ALL>();
         }
+        Cast(obf, acc, RoundMode::CAST_RINT, pad_len);
+        PipeBarrier<PIPE_ALL>();
+        DataCopyPad(g_out[static_cast<uint64_t>(ti) * D + c0], obf, cp);
+        PipeBarrier<PIPE_ALL>();
     }
 }
 
@@ -353,7 +360,7 @@ extern "C" __global__ __aicore__ void ominix_scale_causal_mask_f32(
     const int32_t total_rows = T * Hq;
     const int32_t blk_idx = GetBlockIdx();
     const int32_t blk_dim = GetBlockNum();
-    constexpr int32_t CHUNK = 2048;
+    constexpr int32_t CHUNK = 8192;
 
     TPipe pipe;
     TBuf<TPosition::VECCALC> b_pos, b_bf, b_f;
@@ -386,24 +393,20 @@ extern "C" __global__ __aicore__ void ominix_scale_causal_mask_f32(
         const int32_t lim = (p0 + ti + 1 < N) ? (p0 + ti + 1) : N;
         for (int32_t j0 = 0; j0 < N; j0 += CHUNK) {
             const int32_t len     = (N - j0 < CHUNK) ? (N - j0) : CHUNK;
-            const int32_t pad_len = (len + 15) & ~15;
-            if (j0 >= lim) {
-                Duplicate(xf, neg_inf, pad_len);
-                PipeBarrier<PIPE_ALL>();
-            } else {
-                DataCopyExtParams cp_in{1, static_cast<uint32_t>(len * 2), 0, 0, 0};
+            // Fill the masked suffix in one vector operation. Only the
+            // causal prefix is fetched and scaled, including an unaligned
+            // final element. Fully masked tiles never read the input.
+            const int32_t valid = lim <= j0 ? 0 : (lim - j0 < len ? lim - j0 : len);
+            if (valid < len) Duplicate(xf, neg_inf, len);
+            if (valid > 0) {
+                DataCopyExtParams cp_in{1, static_cast<uint32_t>(valid * 2), 0, 0, 0};
                 DataCopyPad(bf, g_in[static_cast<uint64_t>(row) * N + j0], cp_in, pad_bf);
                 PipeBarrier<PIPE_ALL>();
-                Cast(xf, bf, RoundMode::CAST_NONE, pad_len);
+                Cast(xf, bf, RoundMode::CAST_NONE, valid);
                 PipeBarrier<PIPE_V>();
-                Muls(xf, xf, scale, pad_len);
-                PipeBarrier<PIPE_ALL>();
-                const int32_t valid = lim - j0;
-                if (valid < len) {
-                    for (int32_t k = valid; k < len; ++k) xf.SetValue(k, neg_inf);
-                    PipeBarrier<PIPE_ALL>();
-                }
+                Muls(xf, xf, scale, valid);
             }
+            PipeBarrier<PIPE_ALL>();
             DataCopyExtParams cp_out{1, static_cast<uint32_t>(len * 4), 0, 0, 0};
             DataCopyPad(g_out[static_cast<uint64_t>(row) * N + j0], xf, cp_out);
             PipeBarrier<PIPE_ALL>();
