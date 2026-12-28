@@ -1,3 +1,4 @@
+#include "common/euler.h"
 // =============================================================================
 // activations.inl — Fused Activations, Dynamic INT8 Quant & Flow-Matching (7)
 //  11. ominix_swiglu_quant_i8_bf16         (unifies DS4F ClippedSwiGLU + H3 BF16 SwiGLU)
@@ -690,35 +691,9 @@ extern "C" __global__ __aicore__ void ominix_euler_step_f32(
     uint64_t coeff_v_bits)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t N = static_cast<int32_t>(N64);
-    if (N <= 0) return;
-    const float cv = bits_to_f32(static_cast<uint32_t>(coeff_v_bits));
-
-    const int32_t bid = static_cast<int32_t>(GetBlockIdx()), bnum = static_cast<int32_t>(GetBlockNum());
-    constexpr int32_t TILE = 4096;
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> bx, bv;
-    pipe.InitBuffer(bx, TILE * sizeof(float));
-    pipe.InitBuffer(bv, TILE * sizeof(float));
-    LocalTensor<float> ux = bx.Get<float>(), uv = bv.Get<float>();
-
-    GlobalTensor<float> gx, gv;
-    gx.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x_f32), N);
-    gv.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(v_f32), N);
-
-    const int32_t nt = (N + TILE - 1) / TILE;
-    for (int32_t ti = bid; ti < nt; ti += bnum) {
-        const int32_t off  = ti * TILE;
-        int32_t len = N - off; if (len > TILE) len = TILE;
-        const int32_t alen = (len + 7) & ~7;
-        DataCopy(ux, gx[off], alen);
-        DataCopy(uv, gv[off], alen);
-        PipeBarrier<PIPE_ALL>();
-        Axpy(ux, uv, cv, alen);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(gx[off], ux, alen);
-        PipeBarrier<PIPE_ALL>();
-    }
+    union { uint32_t u; float f; } coeff;
+    coeff.u = static_cast<uint32_t>(coeff_v_bits);
+    ominix_euler::update<false>(x_f32, v_f32, nullptr, N64, coeff.f);
 }
 
 // -----------------------------------------------------------------------------
@@ -732,45 +707,7 @@ extern "C" __global__ __aicore__ void ominix_euler_step_f16(
     uint64_t dt_bits)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t N = static_cast<int32_t>(N64);
-    if (N <= 0) return;
-    const float dt = bits_to_f32(static_cast<uint32_t>(dt_bits));
-
-    const int32_t bid = static_cast<int32_t>(GetBlockIdx()), bnum = static_cast<int32_t>(GetBlockNum());
-    constexpr int32_t TILE = 4096;
-
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> b_lf, b_pf, b_h16;
-    pipe.InitBuffer(b_lf,  TILE * sizeof(float));
-    pipe.InitBuffer(b_pf,  TILE * sizeof(float));
-    pipe.InitBuffer(b_h16, TILE * sizeof(half));
-
-    LocalTensor<float> u_lf  = b_lf.Get<float>();
-    LocalTensor<float> u_pf  = b_pf.Get<float>();
-    LocalTensor<half>  u_h16 = b_h16.Get<half>();
-
-    GlobalTensor<float> g_lf;
-    GlobalTensor<half>  g_p16, g_l16;
-    g_lf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(lat_f32), N);
-    g_p16.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(pred_f16), N);
-    g_l16.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(lat_f16_out), N);
-
-    const int32_t n_tiles = (N + TILE - 1) / TILE;
-    for (int32_t ti = bid; ti < n_tiles; ti += bnum) {
-        const int32_t off  = ti * TILE;
-        int32_t len = N - off; if (len > TILE) len = TILE;
-        const int32_t alen = (len + 15) & ~15;
-        DataCopy(u_lf,  g_lf[off],  alen);
-        DataCopy(u_h16, g_p16[off], alen);
-        PipeBarrier<PIPE_ALL>();
-        Cast(u_pf, u_h16, RoundMode::CAST_NONE, alen);
-        PipeBarrier<PIPE_V>();
-        Axpy(u_lf, u_pf, dt, alen);
-        PipeBarrier<PIPE_V>();
-        Cast(u_h16, u_lf, RoundMode::CAST_RINT, alen);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(g_lf[off],  u_lf,  alen);
-        DataCopy(g_l16[off], u_h16, alen);
-        PipeBarrier<PIPE_ALL>();
-    }
+    union { uint32_t u; float f; } coeff;
+    coeff.u = static_cast<uint32_t>(dt_bits);
+    ominix_euler::update<true>(lat_f32, pred_f16, lat_f16_out, N64, coeff.f);
 }

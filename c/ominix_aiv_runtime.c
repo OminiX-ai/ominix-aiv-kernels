@@ -461,7 +461,7 @@ ominix_acl_err_t ominix_aiv_euler_step_f32(
 {
     if (N <= 0) return 0;
     struct { void *x, *v; int64_t N64; uint64_t cv_bits; } a = { x_f32, v_f32, N, f32_to_u64_bits(coeff_v) };
-    return LAUNCH(h, h->fn_euler_f32, choose_blocks((N + 4095) / 4096, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_euler_f32, choose_blocks((N - 1) / 8192 + 1, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 ominix_acl_err_t ominix_aiv_euler_step_f16(
@@ -470,7 +470,7 @@ ominix_acl_err_t ominix_aiv_euler_step_f16(
 {
     if (N <= 0) return 0;
     struct { void *lf, *pf, *lo; int64_t N64; uint64_t dt_bits; } a = { lat_f32, pred_f16, lat_f16_out, N, f32_to_u64_bits(dt) };
-    return LAUNCH(h, h->fn_euler_f16, choose_blocks((N + 4095) / 4096, OMINIX_MAX_BLOCKS), stream, a);
+    return LAUNCH(h, h->fn_euler_f16, choose_blocks((N - 1) / 8192 + 1, OMINIX_MAX_BLOCKS), stream, a);
 }
 
 /* --- Category C --- */

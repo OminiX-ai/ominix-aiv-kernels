@@ -32,3 +32,19 @@ Each side uses the same device and stream, with five warm-up launches. The harne
 - Five rows have zero timing trials. The BF16 clipping case uses a host-clipped reference for the up projection. Four narrow normalization cases use a synchronized reference with zero shift and scale. The candidate disables modulation as requested by its flags.
 - Independent checks also cover positive and negative clipping, scale writes, INT8 tails, and argmax when every score is negative infinity. These do not contribute timing rows. Using the original runtime for both sides fails each of the `tails`, `clip`, `negative` and `identity` groups.
 - For convolution the recurrent state is checked with separate and aliased input/output, partial channels and partial time tiles. For Ulysses the checks include partial sequences, padding and wire-format scales. Cache, residual and scale writes count toward the byte totals.
+
+## B2 Euler step and loader recheck
+
+The [Euler comparisons](910b2_euler.csv) run three inputs at each of 61
+lengths per precision. The older 4096-element path modified guard elements
+in 46 FP16 and 43 FP32 lengths. The new 8192-element double buffer uses
+exact byte lengths for the last DMA. All active bytes matched the CPU
+calculation and every guard remained intact. On 14 timed shapes the median
+speed ratios against the previous release were 1.0353 for FP16 and
+1.0049 for FP32. These ratios exclude decoder and file I/O.
+
+The [release comparison](910b2_release.csv) covers 155 calls against the
+previous ELF on B2 with zero changed bytes. The 28 numerical reference tests
+also passed. The CPU executable ominix_aiv_test_device_cache checks parallel
+registration, failed lookups, explicit and implicit device IDs and retries.
+Enable OMINIX_AIV_BUILD_TESTS in CMake to build both checks.

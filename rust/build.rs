@@ -42,6 +42,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", repo_root.join("kernels/common/ominix_aiv_common.h").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("kernels/norm_quant.inl").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("kernels/activations.inl").display());
+    println!("cargo:rerun-if-changed={}", repo_root.join("kernels/common/euler.h").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("kernels/routing_reduction.inl").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("kernels/mxfp4_ssm.inl").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("kernels/ulysses_sp.inl").display());
