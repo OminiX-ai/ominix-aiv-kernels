@@ -167,6 +167,18 @@ impl AivKernels {
             )?;
             Ok(fh)
         };
+        let kernels = Self::resolve(bin_handle, get_fn);
+        if kernels.is_err() {
+            // No AivKernels instance exists to run Drop on partial lookup.
+            let _ = unsafe { aclrtBinaryUnLoad(bin_handle) };
+        }
+        kernels
+    }
+
+    fn resolve(
+        bin_handle: AclrtBinHandle,
+        mut get_fn: impl FnMut(&str) -> Result<AclrtFuncHandle, AivError>,
+    ) -> Result<Self, AivError> {
         Ok(Self {
             bin_handle,
             fn_rmsnorm_q8_bf16: get_fn("ominix_rmsnorm_quant_i8_bf16")?,
@@ -496,4 +508,23 @@ impl AivKernels {
         struct Args { x: *mut c_void, w: *mut c_void, s: *mut c_void, alpha: *mut c_void, out: *mut c_void, t: i64, n: i64, k: i64, mode: i64, p_bits: u64 }
         self.launch(self.fn_mxfp4_gemv_fused_bf16, choose_blocks(n), stream, Args { x: x_bf16, w: w_u8, s: scale_u8, alpha: alpha_f32, out: out_bf16, t, n, k, mode, p_bits: param.to_bits() as u64 }, "ominix_mxfp4_gemv_fused_bf16")
     }
+}
+
+#[test]
+fn all_lookup_names_are_in_the_linked_image() {
+    let symbols: std::collections::HashSet<_> = ELF_DAV_C220_VEC.split(|&byte| byte == 0).collect();
+    let mut lookups = std::collections::HashSet::new();
+    AivKernels::resolve(ptr::null_mut(), |name| {
+        assert!(
+            symbols.contains(name.as_bytes()),
+            "missing AIV symbol {name}"
+        );
+        assert!(
+            lookups.insert(name.to_owned()),
+            "duplicate AIV symbol {name}"
+        );
+        Ok(ptr::null_mut())
+    })
+    .unwrap();
+    assert_eq!(lookups.len(), 28);
 }
