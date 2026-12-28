@@ -85,7 +85,10 @@ const uint8_t* ominix_aiv_get_elf_bytes(size_t* out_len);
 /* Load the unified ELF onto `dev_id` (< 0 uses current device). Pass NULL vtable for auto dlopen/dlsym. */
 ominix_acl_err_t ominix_aiv_load(int32_t dev_id, const ominix_aiv_acl_vtable_t* vtable, ominix_aiv_handle_t** out_handle);
 
-/* Per-device process-wide singleton loader (thread-safe, idempotent). Returns NULL on failure. */
+/* Thread-safe process-wide singleton per device (0..15). A negative ID
+ * queries aclrtGetDevice in the current process. With a private vtable
+ * and no exported aclrtGetDevice, supply an explicit device ID.
+ * Returns NULL on failure. A subsequent call can retry. */
 ominix_aiv_handle_t* ominix_aiv_get_device_handle(int32_t dev_id, const ominix_aiv_acl_vtable_t* vtable);
 
 /* Unload a handle created by ominix_aiv_load() (do NOT call on ominix_aiv_get_device_handle()). */

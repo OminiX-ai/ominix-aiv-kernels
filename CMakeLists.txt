@@ -37,4 +37,9 @@ if(OMINIX_AIV_BUILD_TESTS)
     add_executable(ominix_aiv_test_c "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aiv_c.cpp")
     set_target_properties(ominix_aiv_test_c PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_link_libraries(ominix_aiv_test_c PRIVATE ominix_aiv)
+
+    add_executable(ominix_aiv_test_device_cache tests/test_device_cache.cpp)
+    set_target_properties(ominix_aiv_test_device_cache PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON ENABLE_EXPORTS ON)
+    target_link_libraries(ominix_aiv_test_device_cache PRIVATE ominix_aiv)
 endif()

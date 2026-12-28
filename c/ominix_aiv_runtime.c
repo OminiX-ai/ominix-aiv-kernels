@@ -145,8 +145,16 @@ ominix_acl_err_t ominix_aiv_load(int32_t dev_id, const ominix_aiv_acl_vtable_t* 
         return -1;
     }
 
+    if (!h->vt.binary_load_from_data || !h->vt.binary_get_function || !h->vt.launch_kernel_with_host_args) {
+        free(h);
+        return -1;
+    }
     if (dev_id >= 0 && h->vt.set_device) {
-        h->vt.set_device(dev_id);
+        ominix_acl_err_t rc = h->vt.set_device(dev_id);
+        if (rc != 0) {
+            free(h);
+            return rc;
+        }
     }
 
     ominix_bin_opt_t opt;
@@ -210,19 +218,40 @@ void ominix_aiv_unload(ominix_aiv_handle_t* handle) {
 
 ominix_aiv_handle_t* ominix_aiv_get_device_handle(int32_t dev_id, const ominix_aiv_acl_vtable_t* vtable) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
     static ominix_aiv_handle_t* handles[OMINIX_MAX_DEVICES];
-    static int attempted[OMINIX_MAX_DEVICES];
+    static int loading[OMINIX_MAX_DEVICES];
 
-    int idx = (dev_id >= 0 && dev_id < OMINIX_MAX_DEVICES) ? dev_id : 0;
-    pthread_mutex_lock(&mu);
-    if (!handles[idx] && !attempted[idx]) {
-        attempted[idx] = 1;
-        ominix_aiv_handle_t* h = NULL;
-        if (ominix_aiv_load(dev_id, vtable, &h) == 0) {
-            handles[idx] = h;
+    int32_t idx = dev_id;
+    if (idx < 0) {
+        /* The current context can belong to any device. Do not cache it
+         * in slot zero. The default resolver opens CANN with RTLD_GLOBAL. */
+        typedef ominix_acl_err_t (*get_device_fn)(int32_t*);
+        get_device_fn current = (get_device_fn)dlsym(RTLD_DEFAULT, "aclrtGetDevice");
+        if (!current && !vtable) {
+            ominix_aiv_acl_vtable_t vt;
+            if (resolve_default_vtable(&vt) != 0) return NULL;
+            current = (get_device_fn)dlsym(RTLD_DEFAULT, "aclrtGetDevice");
         }
+        if (!current || current(&idx) != 0) return NULL;
     }
+    if (idx < 0 || idx >= OMINIX_MAX_DEVICES) return NULL;
+
+    /* One loader per device. Keep the lock out of CANN so ranks on other
+     * devices can load in parallel. Only cache complete symbol tables. */
+    pthread_mutex_lock(&mu);
+    while (loading[idx]) pthread_cond_wait(&changed, &mu);
     ominix_aiv_handle_t* ret = handles[idx];
+    if (!ret) {
+        loading[idx] = 1;
+        pthread_mutex_unlock(&mu);
+        ominix_aiv_handle_t* h = NULL;
+        ominix_acl_err_t rc = ominix_aiv_load(dev_id, vtable, &h);
+        pthread_mutex_lock(&mu);
+        if (rc == 0) handles[idx] = ret = h;
+        loading[idx] = 0;
+        pthread_cond_broadcast(&changed);
+    }
     pthread_mutex_unlock(&mu);
     return ret;
 }
